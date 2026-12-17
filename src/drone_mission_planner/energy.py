@@ -15,10 +15,21 @@ flight-test data:
   P_par = 0.5 * rho * CdA * v^3, where CdA is the equivalent flat-plate
   drag area. A constant avionics draw is added to both.
 
-What is NOT modelled: wind, climb and descent, acceleration, turns,
-battery discharge curves, temperature. A real aircraft will use more
-energy than this estimate, which is exactly why the verdict applies a
-reserve margin and a "marginal" band instead of a single hard line.
+Wind is modelled as a steady wind the aircraft crabs against to hold
+each leg track: cruise power is charged at airspeed, leg time at ground
+speed. A leg whose crosswind exceeds its airspeed, or whose headwind
+cancels ground progress, is infeasible and names wind as the binding
+constraint. Climb energy is potential energy m*g*delta_h divided by a
+climb efficiency. Descent gets no energy credit back. Vertical motion
+happens during the leg; if the climb or descent rate limit needs longer
+than the horizontal leg time, the extra time is charged at hover power
+(climb) or a stated fraction of hover power (descent).
+
+What is NOT modelled: gusts, wind varying with altitude or time,
+acceleration, turns, battery discharge curves, temperature. A real
+aircraft will use more energy than this estimate, which is exactly why
+the verdict applies a reserve margin and a "marginal" band instead of a
+single hard line.
 
 Verdicts:
 
@@ -35,6 +46,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from .mission import wind_ground_speed
 
 if TYPE_CHECKING:
     from .mission import Mission
@@ -58,6 +71,10 @@ class AircraftSpec:
     air_density_kg_m3: float = 1.225
     drag_area_m2: float = 0.03  # equivalent flat-plate area, Cd * A
     avionics_w: float = 10.0
+    climb_rate_mps: float = 3.0
+    descent_rate_mps: float = 2.0
+    climb_efficiency: float = 0.75  # potential energy out per energy in
+    descent_power_fraction: float = 0.85  # of hover power, extra time only
 
     @property
     def disk_area_m2(self) -> float:
@@ -96,6 +113,13 @@ class LegEnergy:
     distance_m: float
     time_s: float
     energy_wh: float
+    airspeed_mps: float = 0.0
+    ground_speed_mps: float = 0.0
+    heading_deg: float = 0.0
+    altitude_change_m: float = 0.0
+    vertical_energy_wh: float = 0.0
+    feasible: bool = True
+    note: str = ""
 
 
 @dataclass
@@ -106,7 +130,10 @@ class EnergyAssessment:
     hover_power_w: float
     leg_energies: list[LegEnergy] = field(default_factory=list)
     cruise_energy_wh: float = 0.0
+    vertical_energy_wh: float = 0.0
     loiter_energy_wh: float = 0.0
+    total_time_s: float = 0.0
+    infeasible_legs: list[int] = field(default_factory=list)
     total_energy_wh: float = 0.0
     usable_energy_wh: float = 0.0
     reserve_fraction: float = 0.20
@@ -123,31 +150,95 @@ def assess_mission(
     """Per-leg and total energy for a mission, with a feasibility verdict."""
     if not 0.0 <= reserve_fraction < 1.0:
         raise ValueError("reserve_fraction must be in [0, 1)")
-    speed = mission.cruise_speed_mps
-    p_cruise = cruise_power_w(aircraft, speed)
+    if aircraft.climb_rate_mps <= 0 or aircraft.descent_rate_mps <= 0:
+        raise ValueError("climb and descent rates must be positive")
+    if not 0.0 < aircraft.climb_efficiency <= 1.0:
+        raise ValueError("climb_efficiency must be in (0, 1]")
+    if aircraft.descent_power_fraction < 0:
+        raise ValueError("descent_power_fraction cannot be negative")
+    p_cruise = cruise_power_w(aircraft, mission.cruise_speed_mps)
     p_hover = hover_power_w(aircraft)
 
     leg_energies: list[LegEnergy] = []
     cruise_energy = 0.0
+    vertical_energy = 0.0
+    leg_time_total = 0.0
+    infeasible_legs: list[int] = []
+    wind_note = ""
     for leg in mission.legs():
-        time_s = leg.distance_m / speed
-        energy_wh = p_cruise * time_s / 3600.0
-        cruise_energy += energy_wh
+        airspeed = leg.airspeed_mps or mission.cruise_speed_mps
+        try:
+            ground, heading = wind_ground_speed(
+                leg.bearing_deg, airspeed, mission.wind
+            )
+        except ValueError as exc:
+            infeasible_legs.append(leg.index)
+            wind_note = f"wind on leg {leg.index}: {exc}"
+            leg_energies.append(
+                LegEnergy(
+                    leg_index=leg.index,
+                    distance_m=leg.distance_m,
+                    time_s=math.inf,
+                    energy_wh=math.inf,
+                    airspeed_mps=airspeed,
+                    altitude_change_m=leg.altitude_change_m,
+                    feasible=False,
+                    note=str(exc),
+                )
+            )
+            continue
+        horizontal_time = leg.distance_m / ground
+        delta_h = leg.altitude_change_m
+        if delta_h > 0:
+            vertical_time = delta_h / aircraft.climb_rate_mps
+            climb_wh = (
+                aircraft.mass_kg * G * delta_h
+                / aircraft.climb_efficiency / 3600.0
+            )
+            extra_power = p_hover
+        elif delta_h < 0:
+            vertical_time = -delta_h / aircraft.descent_rate_mps
+            climb_wh = 0.0  # no regenerative credit on descent
+            extra_power = aircraft.descent_power_fraction * p_hover
+        else:
+            vertical_time = 0.0
+            climb_wh = 0.0
+            extra_power = p_hover
+        extra_time = max(0.0, vertical_time - horizontal_time)
+        leg_vertical_wh = climb_wh + extra_power * extra_time / 3600.0
+        leg_cruise_wh = cruise_power_w(aircraft, airspeed) * horizontal_time / 3600.0
+        time_s = horizontal_time + extra_time
+        cruise_energy += leg_cruise_wh
+        vertical_energy += leg_vertical_wh
+        leg_time_total += time_s
         leg_energies.append(
             LegEnergy(
                 leg_index=leg.index,
                 distance_m=leg.distance_m,
                 time_s=time_s,
-                energy_wh=energy_wh,
+                energy_wh=leg_cruise_wh + leg_vertical_wh,
+                airspeed_mps=airspeed,
+                ground_speed_mps=ground,
+                heading_deg=heading,
+                altitude_change_m=delta_h,
+                vertical_energy_wh=leg_vertical_wh,
             )
         )
 
     loiter_energy = p_hover * mission.total_dwell_s() / 3600.0
-    total = cruise_energy + loiter_energy
+    if infeasible_legs:
+        cruise_energy = math.inf
+        vertical_energy = math.inf
+        leg_time_total = math.inf
+    total = cruise_energy + vertical_energy + loiter_energy
+    total_time = leg_time_total + mission.total_dwell_s()
     usable = aircraft.battery_wh * (1.0 - reserve_fraction)
     margin = usable - total
 
-    if total > usable:
+    if infeasible_legs:
+        verdict = INFEASIBLE
+        binding = wind_note
+    elif total > usable:
         verdict = INFEASIBLE
         binding = "battery energy"
     elif total > 0.9 * usable:
@@ -162,7 +253,10 @@ def assess_mission(
         hover_power_w=p_hover,
         leg_energies=leg_energies,
         cruise_energy_wh=cruise_energy,
+        vertical_energy_wh=vertical_energy,
         loiter_energy_wh=loiter_energy,
+        total_time_s=total_time,
+        infeasible_legs=infeasible_legs,
         total_energy_wh=total,
         usable_energy_wh=usable,
         reserve_fraction=reserve_fraction,

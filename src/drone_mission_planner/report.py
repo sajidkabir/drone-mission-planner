@@ -16,6 +16,8 @@ from .mission import Mission
 
 
 def _format_duration(seconds: float) -> str:
+    if seconds == float("inf"):
+        return "not flyable as planned"
     minutes, secs = divmod(int(round(seconds)), 60)
     hours, minutes = divmod(minutes, 60)
     if hours:
@@ -39,25 +41,43 @@ def build_report(
     lines.append("Mission feasibility report")
     lines.append(f"  Mission:         {mission.name}")
     lines.append(f"  Waypoints:       {len(mission.waypoints)}")
-    lines.append(f"  Cruise speed:    {mission.cruise_speed_mps:.1f} m/s")
+    lines.append(f"  Cruise speed:    {mission.cruise_speed_mps:.1f} m/s airspeed")
+    if mission.wind is not None and mission.wind.speed_mps > 0:
+        lines.append(
+            f"  Wind:            {mission.wind.speed_mps:.1f} m/s from "
+            f"{mission.wind.direction_from_deg:.0f} deg"
+        )
+    else:
+        lines.append("  Wind:            calm (none supplied)")
     lines.append(
         f"  Aircraft:        {aircraft.mass_kg:.1f} kg, "
         f"battery {aircraft.battery_wh:.0f} Wh, reserve {reserve_fraction:.0%}"
     )
     lines.append("")
     lines.append("Legs:")
+    leg_energy = {le.leg_index: le for le in assessment.leg_energies}
     if legs:
         for leg in legs:
+            le = leg_energy.get(leg.index)
             lines.append(
                 f"  Leg {leg.index}: WP{leg.from_index + 1} -> WP{leg.to_index + 1}"
                 f"  {leg.distance_m:9.1f} m  bearing {leg.bearing_deg:5.1f} deg"
                 f"  cumulative {leg.cumulative_m:9.1f} m"
             )
+            if le is not None and le.feasible:
+                lines.append(
+                    f"         air {le.airspeed_mps:.1f} m/s  ground "
+                    f"{le.ground_speed_mps:.1f} m/s  heading {le.heading_deg:.0f} deg"
+                    f"  alt change {le.altitude_change_m:+.0f} m"
+                    f"  time {le.time_s:.0f} s  energy {le.energy_wh:.1f} Wh"
+                )
+            elif le is not None:
+                lines.append(f"         INFEASIBLE: {le.note}")
     else:
         lines.append("  (no legs: a mission needs at least two waypoints)")
     lines.append(f"  Total distance:  {mission.total_distance_m():.1f} m")
     lines.append(
-        f"  Est. duration:   {_format_duration(mission.estimated_duration_s())}"
+        f"  Est. duration:   {_format_duration(assessment.total_time_s)}"
         f" (includes {mission.total_dwell_s():.0f} s of loiter)"
     )
     lines.append("")
@@ -84,6 +104,7 @@ def build_report(
         f"   Hover power: {assessment.hover_power_w:.1f} W"
     )
     lines.append(f"  Cruise energy:   {assessment.cruise_energy_wh:.1f} Wh")
+    lines.append(f"  Vertical energy: {assessment.vertical_energy_wh:.1f} Wh")
     lines.append(f"  Loiter energy:   {assessment.loiter_energy_wh:.1f} Wh")
     lines.append(f"  Total energy:    {assessment.total_energy_wh:.1f} Wh")
     lines.append(

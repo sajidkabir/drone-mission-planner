@@ -20,7 +20,7 @@ from pathlib import Path
 from .energy import AircraftSpec
 from .export import write_qgc_wpl
 from .geofence import Geofence
-from .mission import Mission
+from .mission import Mission, Wind
 from .report import build_report
 
 # The demo mission mirrors examples/dhaka_survey.json: a photo survey grid
@@ -73,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
 
     check = sub.add_parser("check", help="check a mission JSON file")
     check.add_argument("path", help="path to the mission JSON file")
+    check.add_argument("--wind-speed", type=float, default=None,
+                       help="steady wind speed m/s, overrides the mission file")
+    check.add_argument("--wind-from", type=float, default=0.0,
+                       help="wind direction FROM, degrees true (default 0)")
     check.add_argument(
         "--reserve",
         type=float,
@@ -81,6 +85,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     demo = sub.add_parser("demo", help="run the bundled Dhaka survey demo mission")
+    demo.add_argument("--wind-speed", type=float, default=None,
+                      help="steady wind speed m/s for the demo mission")
+    demo.add_argument("--wind-from", type=float, default=0.0,
+                      help="wind direction FROM, degrees true (default 0)")
     demo.add_argument(
         "--reserve",
         type=float,
@@ -113,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, json.JSONDecodeError, KeyError, ValueError) as exc:
             print(f"error: could not load mission file: {exc}", file=sys.stderr)
             return 2
+        if args.wind_speed is not None:
+            mission.wind = Wind(args.wind_speed, args.wind_from)
         print(build_report(mission, geofence, aircraft, reserve_fraction=args.reserve))
         return 0
 
@@ -134,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "demo":
         mission, geofence, aircraft = plan_from_dict(DEMO_MISSION)
+        if args.wind_speed is not None:
+            mission.wind = Wind(args.wind_speed, args.wind_from)
         print(build_report(mission, geofence, aircraft, reserve_fraction=args.reserve))
         return 0
 

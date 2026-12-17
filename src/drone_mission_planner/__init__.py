@@ -20,10 +20,10 @@ from .energy import (
 from .export import to_qgc_wpl, write_qgc_wpl
 from .geo import destination_point, haversine_m, initial_bearing_deg
 from .geofence import Geofence, GeofenceViolation, point_in_polygon
-from .mission import Leg, Mission, Waypoint
+from .mission import Leg, Mission, Waypoint, Wind, wind_ground_speed
 from .report import build_report
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "AircraftSpec",
@@ -37,6 +37,7 @@ __all__ = [
     "MARGINAL",
     "Mission",
     "Waypoint",
+    "Wind",
     "__version__",
     "assess_mission",
     "build_report",
@@ -47,5 +48,6 @@ __all__ = [
     "initial_bearing_deg",
     "point_in_polygon",
     "to_qgc_wpl",
+    "wind_ground_speed",
     "write_qgc_wpl",
 ]

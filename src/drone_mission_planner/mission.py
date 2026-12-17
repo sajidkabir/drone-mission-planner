@@ -1,6 +1,7 @@
 """Mission data model: waypoints, legs, and JSON round-tripping.
 
-A Mission is an ordered list of Waypoints flown at one cruise speed. The
+A Mission is an ordered list of Waypoints flown at a cruise airspeed,
+with optional per-leg airspeeds and an optional steady wind. The
 first waypoint is normally the launch point and the last one the recovery
 point, but the model does not force that: legs are simply computed between
 consecutive waypoints.
@@ -11,28 +12,100 @@ sections are read by the CLI and the report builder, not by this module):
     {
       "name": "Dhaka north survey",
       "cruise_speed_mps": 10.0,
+      "wind": {"speed_mps": 5.0, "direction_from_deg": 270},
       "aircraft": {"mass_kg": 3.0, "battery_wh": 400.0},
       "geofence": [[23.80, 90.40], [23.80, 90.475], ...],
       "waypoints": [
         {"lat": 23.8103, "lon": 90.4125, "altitude_m": 50, "action": "none"},
-        {"lat": 23.83, "lon": 90.43, "altitude_m": 60, "action": "photo"}
+        {"lat": 23.83, "lon": 90.43, "altitude_m": 60, "action": "photo",
+         "speed_mps": 8.0}
       ]
     }
 
 Waypoint actions are "none" (pass through), "photo" (trigger a camera at
 the point, no dwell time), and "loiter" (hold position for loiter_s
 seconds, which costs hover energy).
+
+Speed convention: ``speed_mps`` on a waypoint is the commanded airspeed
+for the leg that ends at that waypoint. Waypoints without it use the
+mission cruise speed. Wind uses the meteorological convention:
+``direction_from_deg`` is where the wind comes FROM, so 270 means a
+westerly blowing toward the east.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .geo import haversine_m, initial_bearing_deg
 
 ACTIONS = ("none", "photo", "loiter")
+
+
+@dataclass
+class Wind:
+    """Steady wind. Direction is where it comes FROM, degrees true."""
+
+    speed_mps: float = 0.0
+    direction_from_deg: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.speed_mps < 0:
+            raise ValueError("wind speed cannot be negative")
+        self.direction_from_deg %= 360.0
+
+    def to_dict(self) -> dict:
+        return {
+            "speed_mps": self.speed_mps,
+            "direction_from_deg": self.direction_from_deg,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Wind":
+        return cls(
+            speed_mps=float(data.get("speed_mps", 0.0)),
+            direction_from_deg=float(
+                data.get("direction_from_deg", data.get("from_deg", 0.0))
+            ),
+        )
+
+
+def wind_ground_speed(
+    course_deg: float, airspeed_mps: float, wind: Wind | None
+) -> tuple[float, float]:
+    """Return (ground_speed_mps, heading_deg) to hold the given course.
+
+    The aircraft crabs into the crosswind component, so only the
+    along-track part of its airspeed plus the along-track wind component
+    moves it over the ground. Raises ValueError when the crosswind is
+    stronger than the airspeed (the track cannot be held) or when the
+    headwind cancels all ground progress.
+    """
+    if airspeed_mps <= 0:
+        raise ValueError("airspeed must be positive")
+    if wind is None or wind.speed_mps == 0:
+        return airspeed_mps, course_deg % 360.0
+    rel = math.radians(wind.direction_from_deg - course_deg)
+    crosswind = wind.speed_mps * math.sin(rel)
+    along_wind = -wind.speed_mps * math.cos(rel)
+    if abs(crosswind) > airspeed_mps:
+        raise ValueError(
+            f"crosswind {abs(crosswind):.1f} m/s exceeds airspeed "
+            f"{airspeed_mps:.1f} m/s, track cannot be held"
+        )
+    crab_deg = math.degrees(math.asin(crosswind / airspeed_mps))
+    ground = math.sqrt(airspeed_mps**2 - crosswind**2) + along_wind
+    if ground <= 0:
+        raise ValueError(
+            f"headwind cancels ground progress at airspeed {airspeed_mps:.1f} m/s"
+        )
+    heading = (course_deg + crab_deg) % 360.0
+    if heading > 359.999999 or heading < 1e-9:
+        heading = 0.0
+    return ground, heading
 
 
 @dataclass
@@ -44,6 +117,7 @@ class Waypoint:
     altitude_m: float = 50.0
     action: str = "none"
     loiter_s: float = 0.0
+    speed_mps: float | None = None  # airspeed for the leg ending here
 
     def __post_init__(self) -> None:
         if self.action not in ACTIONS:
@@ -52,6 +126,8 @@ class Waypoint:
             )
         if self.loiter_s < 0:
             raise ValueError("loiter_s cannot be negative")
+        if self.speed_mps is not None and self.speed_mps <= 0:
+            raise ValueError("speed_mps must be positive")
 
     @property
     def dwell_s(self) -> float:
@@ -65,6 +141,7 @@ class Waypoint:
             "altitude_m": self.altitude_m,
             "action": self.action,
             "loiter_s": self.loiter_s,
+            "speed_mps": self.speed_mps,
         }
 
     @classmethod
@@ -75,6 +152,9 @@ class Waypoint:
             altitude_m=float(data.get("altitude_m", 50.0)),
             action=str(data.get("action", "none")),
             loiter_s=float(data.get("loiter_s", 0.0)),
+            speed_mps=(
+                float(data["speed_mps"]) if data.get("speed_mps") is not None else None
+            ),
         )
 
 
@@ -88,15 +168,18 @@ class Leg:
     distance_m: float
     bearing_deg: float
     cumulative_m: float  # distance from mission start to the end of this leg
+    airspeed_mps: float = 0.0  # commanded airspeed on this leg
+    altitude_change_m: float = 0.0  # destination altitude minus departure
 
 
 @dataclass
 class Mission:
-    """An ordered waypoint list flown at a single cruise speed."""
+    """An ordered waypoint list with cruise speed, per-leg speeds, wind."""
 
     name: str = "Untitled mission"
     waypoints: list[Waypoint] = field(default_factory=list)
     cruise_speed_mps: float = 12.0
+    wind: Wind | None = None
 
     def legs(self) -> list[Leg]:
         """Compute the leg between each pair of consecutive waypoints."""
@@ -115,6 +198,11 @@ class Mission:
                     distance_m=distance,
                     bearing_deg=initial_bearing_deg(a.lat, a.lon, b.lat, b.lon),
                     cumulative_m=cumulative,
+                    airspeed_mps=(
+                        b.speed_mps if b.speed_mps is not None
+                        else self.cruise_speed_mps
+                    ),
+                    altitude_change_m=b.altitude_m - a.altitude_m,
                 )
             )
         return legs
@@ -130,19 +218,28 @@ class Mission:
     def estimated_duration_s(self, cruise_speed_mps: float | None = None) -> float:
         """Flight time estimate: cruise time over all legs plus dwell time.
 
-        Climb, descent, acceleration, and turns are not modelled, so treat
-        this as a lower bound. The energy module applies the same leg times
-        so the report stays internally consistent.
+        Wind and per-leg airspeeds are included through ground speed.
+        Vertical time, acceleration, and turns are not included here; the
+        energy assessment adds vertical time and the report uses that
+        total. A cruise_speed_mps argument forces that airspeed on every
+        leg, ignoring per-leg speeds.
         """
-        speed = self.cruise_speed_mps if cruise_speed_mps is None else cruise_speed_mps
-        if speed <= 0:
+        if cruise_speed_mps is not None and cruise_speed_mps <= 0:
             raise ValueError("cruise speed must be positive")
-        return self.total_distance_m() / speed + self.total_dwell_s()
+        total = self.total_dwell_s()
+        for leg in self.legs():
+            airspeed = (
+                cruise_speed_mps if cruise_speed_mps is not None else leg.airspeed_mps
+            )
+            ground, _heading = wind_ground_speed(leg.bearing_deg, airspeed, self.wind)
+            total += leg.distance_m / ground
+        return total
 
     def to_dict(self) -> dict:
         return {
             "name": self.name,
             "cruise_speed_mps": self.cruise_speed_mps,
+            "wind": self.wind.to_dict() if self.wind is not None else None,
             "waypoints": [wp.to_dict() for wp in self.waypoints],
         }
 
@@ -152,6 +249,7 @@ class Mission:
             name=str(data.get("name", "Untitled mission")),
             cruise_speed_mps=float(data.get("cruise_speed_mps", 12.0)),
             waypoints=[Waypoint.from_dict(wp) for wp in data.get("waypoints", [])],
+            wind=Wind.from_dict(data["wind"]) if data.get("wind") else None,
         )
 
     def to_json(self) -> str:
