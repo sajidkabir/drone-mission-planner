@@ -1,5 +1,4 @@
 # drone-mission-planner
-> Try it in your browser: [sajidkabir.com/drone-mission-planner](https://sajidkabir.com/drone-mission-planner) · Install: `pip install drone-mission-planner`
 
 [![CI](https://github.com/sajidkabir/drone-mission-planner/actions/workflows/ci.yml/badge.svg)](https://github.com/sajidkabir/drone-mission-planner/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -204,11 +203,14 @@ the plumbing:
   Distortion is negligible for fences a few kilometres across and grows
   for large or polar polygons. Fences crossing the antimeridian are not
   supported.
-- No wind model yet: a headwind leg and a tailwind leg cost the same here.
-- No climb, descent, acceleration, or turn energy. Totals are lower bounds.
+- Wind is one steady vector for the whole mission: no gusts, and no
+  change with altitude or time. The aircraft is assumed to crab to hold
+  each leg track exactly.
+- Climb energy is potential energy over a climb efficiency; descent
+  gets no credit back. No acceleration or turn energy. Totals are
+  still lower bounds.
 - The cruise induced term is the high-speed approximation, clamped at
   1 m/s; power at very low speeds is approximate.
-- One cruise speed for the whole mission; no per-leg speeds.
 - The geofence is two-dimensional: altitude is recorded on waypoints but
   not checked.
 - The battery is an ideal energy bucket: no discharge curve, C-rate, or
@@ -220,11 +222,9 @@ These are deliberate. Each one is a clean extension point, listed below.
 
 Ideas are welcome. Roughly in order of expected value:
 
-- **Wind model**: a wind vector per mission, with ground speed and energy
-  adjusted per leg by heading.
-- **Climb and descent energy**: use waypoint altitude changes, with a
-  climb efficiency and partial descent recovery.
-- **Per-leg speed and altitude profiles** instead of one cruise speed.
+- **Wind from forecast data**: fetch or import a forecast profile
+  instead of one hand-entered steady wind, with a gust margin.
+- **Per-leg altitude profiles** and terrain following.
 - **Return-to-home check from every waypoint**: energy to get home from
   the worst point, not just the planned total.
 - **Coverage path generation**: turn a survey polygon into a lawnmower
